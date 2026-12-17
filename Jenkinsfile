@@ -1,5 +1,6 @@
 pipeline {
     agent any
+    options { disableConcurrentBuilds() }
 
     environment {
         DEPLOY = 'true'
@@ -27,14 +28,12 @@ pipeline {
             }
         }
 
-        stage('Inject Backend Environment') {
+        stage('Inject Public Verification Key') {
             steps {
                 withCredentials([
-                    file(credentialsId: env.BACKEND_ENV_CREDENTIALS, variable: 'ENV_FILE'),
                     file(credentialsId: env.SSO_PUBLIC_PEM_CREDENTIALS, variable: 'PUBLIC_PEM_FILE')
                 ]) {
                     sh '''
-                        cp "${ENV_FILE}" be/.env
                         cp "${PUBLIC_PEM_FILE}" be/public.pem
                     '''
                 }
@@ -166,22 +165,33 @@ pipeline {
                     echo "Deploy stage image: ${resolvedImage}"
                 }
                 withCredentials([
-                    sshUserPrivateKey(credentialsId: env.SSH_CREDENTIALS, keyFileVariable: 'SSH_KEY_FILE')
+                    sshUserPrivateKey(credentialsId: env.SSH_CREDENTIALS, keyFileVariable: 'SSH_KEY_FILE'),
+                    file(credentialsId: env.BACKEND_ENV_CREDENTIALS, variable: 'ENV_FILE')
                 ]) {
                     sh '''
                         set -eu
+                        set +x
+                        case "$BUILD_NUMBER" in ''|*[!0-9]*) exit 1 ;; esac
+                        candidate="${VPS_APP_DIR}/.env.jenkins-${BUILD_NUMBER}"
+                        ssh_manager() {
+                            ssh -i "$SSH_KEY_FILE" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=deploy/ssh_known_hosts -o GlobalKnownHostsFile=/dev/null "${VPS_USER}@${VPS_HOST}" "$@"
+                        }
+                        copy_manager() {
+                            scp -i "$SSH_KEY_FILE" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=deploy/ssh_known_hosts -o GlobalKnownHostsFile=/dev/null "$1" "${VPS_USER}@${VPS_HOST}:$2"
+                        }
+                        trap 'ssh_manager rm -f "$candidate" "$candidate.py" >/dev/null 2>&1 || true' EXIT
 
                         echo "[INFO] Preparing VPS deployment directory..."
-                        ssh -i "$SSH_KEY_FILE" -o StrictHostKeyChecking=no ${VPS_USER}@${VPS_HOST} "mkdir -p ${VPS_APP_DIR}"
+                        ssh_manager "umask 077; mkdir -p '${VPS_APP_DIR}'; touch '$candidate'; chmod 0600 '$candidate'"
 
                         echo "[INFO] Copying .env and supervisord config to VPS..."
-                        scp -i "$SSH_KEY_FILE" -o StrictHostKeyChecking=no be/.env ${VPS_USER}@${VPS_HOST}:${VPS_APP_DIR}/.env
-                        scp -i "$SSH_KEY_FILE" -o StrictHostKeyChecking=no be/supervisord.conf ${VPS_USER}@${VPS_HOST}:${VPS_APP_DIR}/supervisord.conf
-                        scp -i "$SSH_KEY_FILE" -o StrictHostKeyChecking=no be/public.pem ${VPS_USER}@${VPS_HOST}:${VPS_APP_DIR}/public.pem
+                        copy_manager "$ENV_FILE" "$candidate"
+                        copy_manager deploy/prepare_database_env.py "$candidate.py"
+                        copy_manager be/supervisord.conf "${VPS_APP_DIR}/supervisord.conf"
+                        copy_manager be/public.pem "${VPS_APP_DIR}/public.pem"
 
                         echo "[INFO] Deploying service with rolling update..."
-                        ssh -i "$SSH_KEY_FILE" -o StrictHostKeyChecking=no ${VPS_USER}@${VPS_HOST} \
-                          'bash -se' -- "${RESOLVED_IMAGE}" "${STACK_NAME}" "${REPLICAS}" "${NETWORK_NAME}" "${VPS_APP_DIR}" <<'EOSSH'
+                        ssh_manager 'bash -se' -- "${RESOLVED_IMAGE}" "${STACK_NAME}" "${REPLICAS}" "${NETWORK_NAME}" "${VPS_APP_DIR}" "$candidate" <<'EOSSH'
                             set -eu
 
                             TARGET_IMAGE="$1"
@@ -189,6 +199,9 @@ pipeline {
                             REPLICAS="$3"
                             NETWORK_NAME="$4"
                             VPS_APP_DIR="$5"
+                            candidate="$6"
+                            pg_ca=arna-pg-vps-ca-20261215
+                            pg_ca_target=/run/secrets/arna_pg_vps_ca
 
                             docker swarm init >/dev/null 2>&1 || true
 
@@ -217,6 +230,13 @@ pipeline {
                             echo "[INFO] TARGET_IMAGE=${TARGET_IMAGE}"
 
                             docker pull "${TARGET_IMAGE}"
+                            docker config inspect "$pg_ca" >/dev/null
+                            if docker service inspect "$STACK_NAME" >/dev/null 2>&1; then
+                                ca="$(docker service inspect "$STACK_NAME" --format '{{range .Spec.TaskTemplate.ContainerSpec.Configs}}{{if eq .File.Name "/run/secrets/arna_pg_vps_ca"}}{{println .ConfigName}}{{end}}{{end}}')"
+                                test "$ca" = "$pg_ca"
+                                test -f "$VPS_APP_DIR/.env"
+                            fi
+                            python3 "$candidate.py" "$candidate" "$VPS_APP_DIR/.env"
 
                             CURRENT_IMAGE="$(docker service inspect "${STACK_NAME}" --format '{{.Spec.TaskTemplate.ContainerSpec.Image}}' 2>/dev/null || true)"
                             if echo "${CURRENT_IMAGE}" | grep -Eq '(^|/)true:latest(@|$)'; then
@@ -233,6 +253,7 @@ pipeline {
                                     --detach=true \
                                     --replicas "${REPLICAS}" \
                                     --network "${NETWORK_NAME}" \
+                                    --config "source=$pg_ca,target=$pg_ca_target,mode=0444" \
                                     --mount type=bind,src=${VPS_APP_DIR}/.env,dst=/app/.env,ro=true \
                                     --mount type=bind,src=${VPS_APP_DIR}/supervisord.conf,dst=/etc/supervisor/conf.d/supervisord.conf,ro=true \
                                     --mount type=bind,src=${VPS_APP_DIR}/public.pem,dst=/app/public.pem,ro=true \
