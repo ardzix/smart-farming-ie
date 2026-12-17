@@ -186,7 +186,7 @@ pipeline {
 
                         echo "[INFO] Copying .env and supervisord config to VPS..."
                         copy_manager "$ENV_FILE" "$candidate"
-                        copy_manager deploy/prepare_database_env.py "$candidate.py"
+                        copy_manager deploy/prepare_runtime_env.py "$candidate.py"
                         copy_manager be/supervisord.conf "${VPS_APP_DIR}/supervisord.conf"
                         copy_manager be/public.pem "${VPS_APP_DIR}/public.pem"
 

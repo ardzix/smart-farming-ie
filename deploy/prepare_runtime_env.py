@@ -1,4 +1,4 @@
-"""Keep the manager's existing PostgreSQL binding in the next runtime env."""
+"""Keep the manager's PostgreSQL binding and Django signing key in the runtime env."""
 
 import os
 import re
@@ -18,32 +18,35 @@ REQUIRED = {
     "PGSSLMODE": "verify-full",
     "PGSSLROOTCERT": "/run/secrets/arna_pg_vps_ca",
 }
-DATABASE_KEYS = {*REQUIRED, "DB_PASSWORD"}
+PRIVATE_KEYS = {"DB_PASSWORD", "DJANGO_SECRET_KEY"}
+MANAGER_KEYS = {*REQUIRED, *PRIVATE_KEYS}
 ASSIGNMENT = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$")
 
 
-def database_values(lines):
+def manager_values(lines):
     binding = {}
     for line in lines:
         match = ASSIGNMENT.match(line)
-        if match is not None and match[1] in DATABASE_KEYS:
+        if match is not None and match[1] in MANAGER_KEYS:
             key, value = match.groups()
             if key in binding:
-                raise ValueError("Duplicate PostgreSQL setting in the runtime env")
+                raise ValueError("Duplicate manager-owned setting in the runtime env")
             binding[key] = value
     if any(binding.get(key, "").strip("'\"").lower() != expected
-           for key, expected in REQUIRED.items()) or not binding.get("DB_PASSWORD", "").strip("'\""):
+           for key, expected in REQUIRED.items()):
         raise ValueError("Runtime env does not contain the approved PostgreSQL binding")
+    if any(not binding.get(key, "").strip("'\"") for key in PRIVATE_KEYS):
+        raise ValueError("A manager-owned credential is missing from the runtime env")
     return binding
 
 
 def prepare(candidate, active):
     incoming = candidate.read_text().splitlines()
-    binding = database_values(active.read_text().splitlines() if active.exists() else incoming)
+    binding = manager_values(active.read_text().splitlines() if active.exists() else incoming)
     kept = []
     for line in incoming:
         match = ASSIGNMENT.match(line)
-        if match is None or match[1] not in DATABASE_KEYS:
+        if match is None or match[1] not in MANAGER_KEYS:
             kept.append(line)
     kept.extend(f"{key}={value}" for key, value in binding.items())
     with NamedTemporaryFile(mode="w", dir=active.parent, delete=False) as output:
