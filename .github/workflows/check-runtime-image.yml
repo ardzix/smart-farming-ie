@@ -1,0 +1,52 @@
+name: Verify Smart Farming image excludes runtime secrets
+
+on:
+  pull_request:
+    paths:
+      - .dockerignore
+      - be/Dockerfile
+      - Jenkinsfile
+      - .github/workflows/check-runtime-image.yml
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Build and inspect the image with a synthetic dotenv file
+        run: |
+          set -euo pipefail
+          test ! -e be/.env
+          printf '%s\n' 'DJANGO_SECRET_KEY=only-a-synthetic-ci-marker' > be/.env
+          trap 'rm -f be/.env' EXIT
+          image=smart-farming-clean-image:ci
+          docker build --file be/Dockerfile --tag "$image" .
+          docker run --rm --network none --entrypoint /usr/bin/test "$image" ! -e /app/.env
+          docker save "$image" --output "$RUNNER_TEMP/smart-farming-image.tar"
+          python3 - "$RUNNER_TEMP/smart-farming-image.tar" <<'PY'
+          import json
+          import sys
+          import tarfile
+
+          checked = 0
+          forbidden = {"app/.env", "app/.wh..env"}
+          secret_keys = {"DJANGO_SECRET_KEY", "JWT_SIGNING_KEY", "DB_PASSWORD"}
+          with tarfile.open(sys.argv[1]) as image:
+              for manifest in json.load(image.extractfile("manifest.json")):
+                  config = json.load(image.extractfile(manifest["Config"]))
+                  names = {entry.split("=", 1)[0] for entry in config["config"].get("Env", [])}
+                  assert not (names & secret_keys), "A runtime secret is present in image metadata"
+                  for name in manifest["Layers"]:
+                      with image.extractfile(name) as blob, tarfile.open(fileobj=blob, mode="r|*") as layer:
+                          for entry in layer:
+                              assert entry.name.removeprefix("./").lstrip("/") not in forbidden, "A layer contains the dotenv file"
+                      checked += 1
+          assert checked > 0
+          print(f"Verified {checked} layers and image configuration")
+          PY
