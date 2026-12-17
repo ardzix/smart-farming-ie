@@ -1,6 +1,9 @@
 pipeline {
     agent any
     options { disableConcurrentBuilds() }
+    parameters {
+        booleanParam(name: 'BUILD_ONLY', defaultValue: false, description: 'Build and publish the image without rolling production')
+    }
 
     environment {
         DEPLOY = 'true'
@@ -151,7 +154,7 @@ pipeline {
 
         stage('Deploy to Swarm (Robust Rolling Update)') {
             when {
-                expression { return env.DEPLOY?.toBoolean() ?: false }
+                expression { return (env.DEPLOY?.toBoolean() ?: false) && !params.BUILD_ONLY }
             }
             steps {
                 script {
